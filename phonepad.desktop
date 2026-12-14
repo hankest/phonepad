@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Phonepad
+Comment=See and control your iPhone
+Exec=phonepad
+Icon=phone
+Categories=Utility;
+Keywords=iphone;mirror;airplay;remote;
