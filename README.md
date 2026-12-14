@@ -14,6 +14,16 @@
 
 See your iPhone's screen on Linux and control it with your mouse and keyboard. Nothing to install on the phone.
 
+## What makes it different
+
+- UxPlay on its own only shows the picture. Phonepad lets you tap, scroll and type too.
+- It does for iPhones what scrcpy does for Android, and you don't need a Mac like you do for Apple's iPhone Mirroring.
+- There is no cable, jailbreak, developer mode or account.
+- A new phone can't mirror until you click "Allow".
+- The whole app is one Python file of about 600 lines, so you can read it before you run it.
+
+Other projects do this on Linux as well. [Phone Mirror](https://github.com/voidrlm/phone-mirror) is the closest and has more settings. [Phone Use](https://github.com/lxe/phoneuse) is made for AI agents and needs an app on the phone.
+
 ## Install
 
 1. Install what it needs.
@@ -68,15 +78,17 @@ Open Phonepad, then pick it on the phone under Control Center > Screen Mirroring
 
 Click to tap, drag to swipe, scroll and type as usual. The buttons on the side open the home screen and the app switcher.
 
+To select text, click in it and hold Shift while you press the arrow keys. Add Ctrl to go a word at a time. Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A work inside the phone; they don't share text with the computer.
+
 ## Problems
 
-- The pointer is off: move the mouse out of the picture and back in. On phones other than the iPhone 12, 13 and 14, start it with the screen size in points, like `phonepad --screen 430x932`. Leave the AssistiveTouch tracking speed at its default.
+- Swipes go too far or stop short: leave the AssistiveTouch tracking speed at its default. On phones other than the iPhone 12, 13 and 14, start it with the screen size in points, like `phonepad --screen 430x932`. Taps land in the right place either way.
 - Nothing moves: turn Bluetooth off and on in the phone's Settings.
 - Phonepad isn't listed on the phone: check the Wi-Fi, and turn off any VPN on the phone.
 - UxPlay stopped: close any other UxPlay that is running.
 - Sound can take two seconds to start when a new video begins. This is a known bug.
 
-Tested with an iPhone 13 (iOS 26.6) on Arch Linux. On the other distros, only the installation has been tested.
+Tested with an iPhone 13 (iOS 26.6) on Arch Linux. Control with the phone held sideways hasn't been tested yet. On the other distros, only the installation has been tested.
 
 ## License
 

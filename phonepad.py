@@ -12,6 +12,7 @@ import argparse
 import math
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -28,7 +29,7 @@ from gi.repository import Gdk, Gio, GLib, Gst, GstApp, Gtk  # noqa: E402, F401  
 
 APP = "io.github.hankest.phonepad"
 BLUEZ, ROOT = "org.bluez", "/io/github/hankest/phonepad"
-MOUSE, KEYS, HOME = 1, 2, 3          # report ids
+MOUSE, KEYS, HOME, SPOT = 1, 2, 3, 4    # report ids
 
 REPORT_MAP = bytes.fromhex(
     # mouse: 5 buttons, 16 bit x/y, wheel
@@ -38,7 +39,11 @@ REPORT_MAP = bytes.fromhex(
     "05010906a101" "8502" "050719e029e71500250175019508" "8102" "950175088103"
     "05081901290595057501" "9102" "950175039103" "0507190029731500257395067508" "8100" "c0"
     # consumer control: one bit, Menu, which is the iPhone's Home button (it ignores AC Home)
-    "050c0901a101" "8503" "0940150025017501950181029507" "8103" "c0")
+    "050c0901a101" "8503" "0940150025017501950181029507" "8103" "c0"
+    # a second mouse that says where to go, not how far: 5 buttons, 16 bit x/y from 0 to SPAN
+    "05010902a1010901a100" "8504" "05091901290515002501950575018102" "950175038103"
+    "050109300931150026ff7f751095028102" "c0c0")
+SPAN = 32767
 
 # evdev-style hardware keycodes (as in the X/Wayland keycode minus 8) -> HID usages, so the
 # phone's own keyboard layout decides what a key means
@@ -49,7 +54,8 @@ HID.update({28: 40, 1: 41, 14: 42, 15: 43, 57: 44, 12: 45, 13: 46, 26: 47, 27: 4
             51: 54, 52: 55, 53: 56, 58: 57, 86: 100, 106: 79, 105: 80, 108: 81, 103: 82, 102: 74, 107: 77,
             104: 75, 109: 78, 111: 76})
 HID.update(zip(range(59, 69), range(58, 68)))                       # F1-F10
-MODS = {29: 1, 42: 2, 56: 4, 125: 8, 97: 16, 54: 32, 100: 64, 126: 128}
+MODS = {29: 8, 42: 2, 56: 4, 125: 8, 97: 8, 54: 32, 100: 64, 126: 128}          # Ctrl is Cmd on an iPhone, ...
+CTRL, BY_WORD = {29, 97}, {14, 103, 105, 106, 108, 111}         # ... but Option with arrows, backspace and delete
 
 
 def mouse_report(buttons, dx, dy, wheel):
@@ -57,8 +63,14 @@ def mouse_report(buttons, dx, dy, wheel):
     return struct.pack("<BhhB", buttons, c(dx, 32767), c(dy, 32767), c(wheel, 127) & 255)
 
 
+def spot_report(buttons, at, screen):
+    return struct.pack("<BHH", buttons, *(round(min(max(a / size, 0), 1) * SPAN) for a, size in zip(at, screen)))
+
+
 def key_report(down):
-    mods = sum(MODS[k] for k in down if k in MODS)
+    mods = 0
+    for k in down:
+        mods |= 4 if k in CTRL and BY_WORD & set(down) else MODS.get(k, 0)
     keys = [HID[k] for k in down if k in HID][-6:]
     return bytes([mods, 0] + keys + [0] * (6 - len(keys)))
 
@@ -105,19 +117,20 @@ def gatt():
             ("mouse", "2a4d", read + ["notify"], bytes(6), (MOUSE, 1)),
             ("keys", "2a4d", read + ["notify"], bytes(8), (KEYS, 1)),
             ("home", "2a4d", read + ["notify"], bytes(1), (HOME, 1)),
-            ("leds", "2a4d", read + ["encrypt-write", put], b"\0", (KEYS, 2))):
+            ("leds", "2a4d", read + ["encrypt-write", put], b"\0", (KEYS, 2)),
+            ("spot", "2a4d", read + ["notify"], bytes(5), (SPOT, 1))):
         add(f"{ROOT}/hid/{name}", CHAR, uuid, f"{ROOT}/hid", flags, value)
         if ref:
             add(f"{ROOT}/hid/{name}/ref", DESC, "2908", f"{ROOT}/hid/{name}", read, bytes(ref))
     return tree, values
 
 
-# How iOS moves its pointer, measured on an iPhone 13 (iOS 26.6) from the mirrored picture: a
-# report of v counts, one every TICK ms, moves it v * gain(v) points, where iOS first rounds the
-# speed v down to a whole number; the pointer stays EDGE points away from the screen's sides.
-# shortcut: only holds for AssistiveTouch's default tracking speed, measure again to support others
-TICK, SLOW, FASTER, EDGE, TOP_SPEED = 11, 0.2284, 0.04532, 15, 28
-BEND = 0.000032
+# iOS ends a touch when the exact mouse (SPOT) moves during it, so drags use the ordinary one, which
+# iOS speeds up. Measured on an iPhone 13 (iOS 26.6) from the mirrored picture: a report of v counts,
+# one every TICK ms, moves v * gain(v) points, where iOS first rounds the speed v down to a whole number.
+# shortcut: drags only fit AssistiveTouch's default tracking speed, measure again to support others
+TICK, SLOW, FASTER, BEND, TOP_SPEED = 11, 0.2284, 0.04532, 0.000032, 28
+SETTLE = 100_000    # microseconds between a jump and a press, or the touch starts on the way there
 
 
 def gain(v):
@@ -136,7 +149,7 @@ def step(at, to, screen):
     if not dx and not dy:
         return 0, 0, at
     g = gain(math.hypot(dx, dy))
-    return dx, dy, tuple(min(max(a + d * g, EDGE), size - EDGE) for a, d, size in zip(at, (dx, dy), screen))
+    return dx, dy, tuple(min(max(a + d * g, 0), size) for a, d, size in zip(at, (dx, dy), screen))
 
 
 CSS = """
@@ -145,6 +158,7 @@ window { background: #14161c; color: #eceff6; }
 .side { background: #1e212a; padding: 8px; }
 .side button { font-size: 12px; padding: 0; }
 """
+TOUCHPAD = 1 / 3    # two-finger scrolling speed, a mouse wheel stays at 1
 DEVICE_ID = r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
 DECODERS = "avdec_h264", "openh264dec", "vah264dec"        # whichever the distro ships
 SIDE = 72           # width of the strip with the buttons
@@ -163,8 +177,9 @@ class Phonepad(Gtk.Application):
         self.screen, self.win = screen, None
         self.buttons, self.keys, self.wheel = 0, [], 0.0
         self.frame = None               # size of the phone's picture, None while it isn't mirroring
-        self.there = self.target = (EDGE, EDGE)
-        self.todo = []                  # (dx, dy) pushes and [buttons, position] clicks still to send
+        self.there = self.target = (0, 0)       # the phone's pointer and ours, in points
+        self.moved = 0                  # when the pointer last jumped
+        self.todo = []                  # (buttons, position) clicks still to send
         self.ticking = self.drawing = False
         self.pipeline = None
         self.phones = os.path.join(GLib.get_user_data_dir(), "phonepad", "phones")     # ids allowed to mirror
@@ -176,6 +191,7 @@ class Phonepad(Gtk.Application):
         if self.win:
             self.win.present()
             return
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)      # or UxPlay outlives us
         css = Gtk.CssProvider()
         css.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_display(
@@ -207,7 +223,7 @@ class Phonepad(Gtk.Application):
         self.win.set_child(row)
 
         move = Gtk.EventControllerMotion()
-        move.connect("enter", self.on_enter)
+        move.connect("enter", self.on_move)
         move.connect("motion", self.on_move)
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", lambda g, *_: self.on_button(g.get_current_button(), True))
@@ -443,18 +459,11 @@ class Phonepad(Gtk.Application):
         wide = self.frame and self.frame[0] > self.frame[1]
         return self.screen[::-1] if wide else self.screen
 
-    def on_enter(self, _c, x, y):
-        if self.frame and not self.buttons:
-            # where the pointer is now is unknown: push it into the corner and count from there,
-            # after a short rest: a step that arrives together with the push is swallowed
-            self.todo += [(-300, -300)] * 12 + [(0, 0)] * 6
-            self.on_move(_c, x, y)
-
     def on_move(self, _c, x, y):
         if not self.frame:
             return
         left, top, w, h = fit(self.picture.get_width(), self.picture.get_height(), self.frame)
-        self.target = tuple(min(max(v * size / have, EDGE), size - EDGE)
+        self.target = tuple(min(max(v * size / have, 0), size)
                             for v, size, have in zip((x - left, y - top), self.turned(), (w, h)))
         self.tick_soon()
 
@@ -462,12 +471,12 @@ class Phonepad(Gtk.Application):
         if not self.frame:
             return
         bit = {1: 1, 3: 2, 2: 4}.get(n, 0)
-        held = next((t[0] for t in reversed(self.todo) if isinstance(t, list)), self.buttons)
-        self.todo.append([held | bit if down else held & ~bit, self.target])
+        held = self.todo[-1][0] if self.todo else self.buttons
+        self.todo.append((held | bit if down else held & ~bit, self.target))
         self.tick_soon()
 
-    def on_scroll(self, _c, _dx, dy):
-        self.wheel -= dy
+    def on_scroll(self, c, _dx, dy):
+        self.wheel -= dy * TOUCHPAD if c.get_unit() == Gdk.ScrollUnit.SURFACE else dy
         self.tick_soon()
         return True
 
@@ -477,22 +486,23 @@ class Phonepad(Gtk.Application):
             GLib.timeout_add(TICK, self.tick)
 
     def tick(self):
-        """One mouse report. Clicks wait in todo until the pointer has arrived."""
+        """One step towards the mouse. Clicks wait in todo until the pointer has arrived."""
         wheel = int(self.wheel)
         self.wheel -= wheel
-        homing = bool(self.todo) and isinstance(self.todo[0], tuple)
-        if homing:
-            dx, dy = self.todo.pop(0)
-            self.there = (EDGE, EDGE)
-        else:
-            dx, dy, self.there = step(self.there, self.todo[0][1] if self.todo else self.target, self.turned())
-            if self.todo and not dx and not dy:
-                self.buttons = self.todo.pop(0)[0]
-                self.send("mouse", mouse_report(self.buttons, 0, 0, wheel))
-                return True
+        goal, screen, now = self.todo[0][1] if self.todo else self.target, self.turned(), GLib.get_monotonic_time()
+        dx = dy = 0
+        if self.buttons:
+            dx, dy, self.there = step(self.there, goal, screen)
+        jump = not self.buttons and goal != self.there
+        if jump:
+            self.there, self.moved = goal, now
+            self.send("spot", spot_report(0, goal, screen))
+        elif self.todo and not dx and not dy and (self.buttons or now - self.moved > SETTLE):
+            self.buttons = self.todo.pop(0)[0]
+            self.send("spot", spot_report(self.buttons, self.there, screen))
         if dx or dy or wheel:
-            self.send("mouse", mouse_report(self.buttons, dx, dy, wheel))
-        self.ticking = bool(dx or dy or self.todo or homing)
+            self.send("mouse", mouse_report(0, dx, dy, wheel))
+        self.ticking = bool(dx or dy or jump or self.todo)
         return self.ticking
 
     def press_home(self, times):
@@ -513,7 +523,7 @@ class Phonepad(Gtk.Application):
 
     def let_go(self):
         self.buttons, self.keys, self.todo = 0, [], []
-        self.send("mouse", mouse_report(0, 0, 0, 0))
+        self.send("spot", spot_report(0, self.there, self.turned()))
         self.send("keys", key_report([]))
 
 
@@ -545,15 +555,19 @@ def report_bits(desc):
 
 
 def test():
-    assert report_bits(REPORT_MAP) == {MOUSE: 8 * len(mouse_report(0, 0, 0, 0)), KEYS: 8 * len(key_report([])), HOME: 8}
+    assert report_bits(REPORT_MAP) == {MOUSE: 8 * len(mouse_report(0, 0, 0, 0)), KEYS: 8 * len(key_report([])), HOME: 8,
+                                       SPOT: 8 * len(spot_report(0, (0, 0), (1, 1)))}
     assert mouse_report(1, -2, 300, -1) == b"\x01\xfe\xff\x2c\x01\xff"
+    assert spot_report(1, (195, 900), (390, 844)) == b"\x01\x00\x40\xff\x7f"
     assert mouse_report(0, 1e9, 0, 999)[1:3] == b"\xff\x7f"
     assert key_report([42, 30]) == bytes([2, 0, 4, 0, 0, 0, 0, 0])                  # shift + a
+    assert key_report([29, 46])[:3] == bytes([8, 0, 6])             # ctrl+c -> cmd+c
+    assert key_report([29, 42, 106])[:3] == bytes([6, 0, 79])       # ctrl+shift+right -> option+shift+right
     assert HID[16] == 20 and HID[44] == 29 and HID[11] == 39 and HID[28] == 40      # q, z, 0, enter
     assert len(key_report(list(HID)[:9])) == 8
     assert gain(15.6) == gain(15) < gain(16)
     for goal in ((200, 400), (15, 829), (375, 15), (16, 16.5), (190.2, 700.7)):
-        at, n = (EDGE, EDGE), 0
+        at, n = (15, 15), 0
         while (go := step(at, goal, (390, 844)))[:2] != (0, 0):
             at, n = go[2], n + 1
             assert n < 80, goal
@@ -561,7 +575,19 @@ def test():
     assert fit(400, 900, (500, 1000)) == (0, 50, 400, 800) and fit(900, 400, (1000, 500)) == (50, 0, 800, 400)
     assert points("844x390") == (390, 844)
     tree, values = gatt()
-    assert len(tree) == 13 and values[ROOT + "/hid/keys/ref"] == b"\2\1" and all(p in tree for p in values)
+    pad, sent = Phonepad((390, 844)), []
+    pad.tick_soon, pad.send, pad.frame = lambda: None, lambda *a: sent.append(a), (390, 844)
+    pad.target = (100, 800)
+    pad.on_button(1, True)
+    pad.target = (100, 300)
+    pad.on_button(1, False)
+    while pad.tick():
+        pass
+    kinds = [(name, report[0]) for name, report in sent]
+    assert kinds[:2] == [("spot", 0), ("spot", 1)] and kinds[-1] == ("spot", 0)     # jump, press, ..., let go
+    assert len(kinds) > 9 and set(kinds[2:-1]) == {("mouse", 0)}                    # no jumps during the drag
+    assert sent[0][1][1:] == sent[1][1][1:] and math.dist(pad.there, (100, 300)) < .8
+    assert len(tree) == 15 and values[ROOT + "/hid/keys/ref"] == b"\2\1" and all(p in tree for p in values)
     print("ok")
 
 
