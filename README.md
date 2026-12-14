@@ -78,7 +78,9 @@ Open Phonepad, then pick it on the phone under Control Center > Screen Mirroring
 
 Click to tap, drag to swipe, scroll and type as usual. The buttons on the side open the home screen and the app switcher.
 
-To select text, click in it and hold Shift while you press the arrow keys. Add Ctrl to go a word at a time. Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A work inside the phone; they don't share text with the computer.
+To select text, click in it and hold Shift while you press the arrow keys. Add Ctrl to go a word at a time. Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+A work inside the phone.
+
+Ctrl+Shift+V types the text you copied on the computer into the phone. The phone and the computer need the same keyboard layout, and anything without a key of its own, like emoji, is left out. Press any key to stop it.
 
 ## Problems
 

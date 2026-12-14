@@ -75,6 +75,28 @@ def key_report(down):
     return bytes([mods, 0] + keys + [0] * (6 - len(keys)))
 
 
+PLAIN = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
+                       "\u2026": "...", "\xa0": " ", "\t": " ", "\r": None})
+
+
+def strokes(text, find):
+    """Key reports that type `text`, and the characters that have no key. find(character) gives its
+    (keycode, level) pairs in the computer's keyboard layout, which the phone's should match."""
+    reports, missing = [], []
+    for ch in text.replace("\r\n", "\n").translate(PLAIN):
+        if ch == "\n":
+            down = [42, 28]             # with Shift, because Enter alone can send a message
+        else:
+            keys = [(code == 86, level, code) for code, level in find(ch) if code in HID and level < 2]
+            if not keys:
+                missing.append(ch)
+                continue
+            _, level, code = min(keys)  # 86 is the extra key next to Shift, which differs most between keyboards
+            down = [42, code] if level else [code]
+        reports += [key_report(down), key_report([])]
+    return reports, missing
+
+
 XML = """<node>
 <interface name="org.freedesktop.DBus.ObjectManager"><method name="GetManagedObjects"><arg type="a{oa{sa{sv}}}" direction="out"/></method></interface>
 <interface name="org.bluez.GattCharacteristic1">
@@ -178,6 +200,7 @@ class Phonepad(Gtk.Application):
         self.buttons, self.keys, self.wheel = 0, [], 0.0
         self.frame = None               # size of the phone's picture, None while it isn't mirroring
         self.there = self.target = (0, 0)       # the phone's pointer and ours, in points
+        self.typing, self.pasting = [], False   # key reports still to send, and whether Ctrl+Shift+V is held
         self.moved = 0                  # when the pointer last jumped
         self.todo = []                  # (buttons, position) clicks still to send
         self.ticking = self.drawing = False
@@ -232,7 +255,7 @@ class Phonepad(Gtk.Application):
         scroll.connect("scroll", self.on_scroll)
         for c in (move, click, scroll):
             self.picture.add_controller(c)
-        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys = self.keyboard = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", lambda _c, _v, code, _s: self.on_key(code - 8, True))
         keys.connect("key-released", lambda _c, _v, code, _s: self.on_key(code - 8, False))
         self.win.add_controller(keys)
@@ -514,15 +537,49 @@ class Phonepad(Gtk.Application):
     def on_key(self, code, down):
         if code not in HID and code not in MODS:
             return False
+        if code == 47 and (self.pasting or CTRL & set(self.keys) and {42, 54} & set(self.keys)):
+            if down and not self.pasting:
+                self.win.get_clipboard().read_text_async(None, self.on_clipboard)
+            self.pasting = down
+            return True
+        if down:
+            self.typing.clear()         # any key stops a paste
         if down and code not in self.keys:
             self.keys.append(code)
         elif not down and code in self.keys:
             self.keys.remove(code)
-        self.send("keys", key_report(self.keys))
+        if not self.typing:
+            self.send("keys", key_report(self.keys))
         return True
+
+    def on_clipboard(self, clipboard, result):
+        try:
+            text = clipboard.read_text_finish(result) or ""
+        except GLib.Error:              # a picture, or nothing at all
+            return
+        display, group = self.win.get_display(), self.keyboard.get_group()
+
+        def find(ch):
+            keys = display.map_keyval(Gdk.unicode_to_keyval(ord(ch)))[1] or []
+            return [(k.keycode - 8, k.level) for k in keys if k.group == group]
+        self.type_text(*strokes(text, find))
+
+    def type_text(self, reports, missing):
+        if missing:
+            self.ask("The phone's keyboard can't type these, so they are left out:\n\n"
+                     + " ".join(dict.fromkeys(missing))[:60], "OK", lambda: None)
+        if reports and not self.typing:
+            self.typing = [key_report([])] + reports        # let go of Ctrl and Shift first
+            GLib.timeout_add(TICK, self.type_next)
+
+    def type_next(self):
+        if self.typing:
+            self.send("keys", self.typing.pop(0))
+        return bool(self.typing)
 
     def let_go(self):
         self.buttons, self.keys, self.todo = 0, [], []
+        self.typing, self.pasting = [], False
         self.send("spot", spot_report(0, self.there, self.turned()))
         self.send("keys", key_report([]))
 
@@ -575,6 +632,10 @@ def test():
     assert fit(400, 900, (500, 1000)) == (0, 50, 400, 800) and fit(900, 400, (1000, 500)) == (50, 0, 800, 400)
     assert points("844x390") == (390, 844)
     tree, values = gatt()
+    us = {"a": [(30, 0)], "A": [(30, 1)], "<": [(86, 0), (51, 1)], "@": [(3, 1)], "'": [(40, 0)], "\u20ac": [(18, 2)]}
+    typed, missing = strokes("aA<\u2019\r\n\u20ac\U0001f600", lambda ch: us.get(ch, []))
+    assert [(t[0], t[2]) for t in typed[::2]] == [(0, 4), (2, 4), (2, 54), (0, 52), (2, 40)]
+    assert missing == ["\u20ac", "\U0001f600"] and not any(map(any, typed[1::2]))
     pad, sent = Phonepad((390, 844)), []
     pad.tick_soon, pad.send, pad.frame = lambda: None, lambda *a: sent.append(a), (390, 844)
     pad.target = (100, 800)
