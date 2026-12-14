@@ -10,7 +10,9 @@ registered with BlueZ. Nothing is installed on the phone.
 """
 import argparse
 import math
+import os
 import re
+import secrets
 import socket
 import struct
 import subprocess
@@ -144,6 +146,7 @@ window { background: #14161c; color: #eceff6; }
 .side { background: #1e212a; padding: 8px; }
 .side button { font-size: 12px; padding: 0; }
 """
+DECODERS = "avdec_h264", "openh264dec", "vah264dec"        # whichever the distro ships
 SIDE = 72           # width of the strip with the buttons
 
 
@@ -163,6 +166,8 @@ class Phonepad(Gtk.Application):
         self.there = self.target = (EDGE, EDGE)
         self.todo = []                  # (dx, dy) pushes and [buttons, position] clicks still to send
         self.ticking = self.drawing = False
+        self.pipeline = None
+        self.code = str(1000 + secrets.randbelow(9000))     # a phone that mirrors for the first time must enter it
         self.bus, self.uxplay, self.trouble, self.was_pairable = None, None, "", None
         self.values, self.listening, self.linked, self.old_bluez = {}, set(), set(), True
 
@@ -222,7 +227,7 @@ class Phonepad(Gtk.Application):
         self.show_state()
 
     def do_shutdown(self):
-        if self.win:
+        if self.pipeline:
             self.pipeline.set_state(Gst.State.NULL)     # or a late frame arrives after Python has gone
         if self.uxplay:
             self.uxplay.terminate()
@@ -238,26 +243,34 @@ class Phonepad(Gtk.Application):
             steps.append("To control the phone:\nopen Settings, then Bluetooth,\n"
                          f"and tap {GLib.get_host_name()}")
         if not self.frame:
-            steps.append("To see it:\nopen Control Center,\nthen Screen Mirroring,\nand pick Phonepad")
+            steps.append("To see it:\nopen Control Center,\nthen Screen Mirroring,\nand pick Phonepad.\n"
+                         f"If it asks for a code: {self.code}")
         self.note.set_label(self.trouble or "\n\n".join(steps))
         self.help.set_visible(bool(self.trouble or not self.frame))
         self.pair.set_visible(not on and not self.accept.get_visible() and self.bus is not None)
 
     # ---- the picture
     def start_picture(self):
+        decoder = next((d for d in DECODERS if Gst.ElementFactory.find(d)), None)
+        if not decoder:
+            self.trouble = "No H.264 decoder for GStreamer was found, so there is no picture.\nSee the README."
+            return
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.pipeline = Gst.parse_launch(
             f"udpsrc address=127.0.0.1 port={port} buffer-size=4000000 "
             'caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264" '
-            "! rtph264depay ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=RGBA "
+            f"! rtph264depay ! h264parse ! {decoder} ! videoconvert ! video/x-raw,format=RGBA "
             "! appsink name=out emit-signals=true sync=false max-buffers=1 drop=true")
         self.pipeline.get_by_name("out").connect("new-sample", self.on_frame)
         self.pipeline.set_state(Gst.State.PLAYING)
+        phones = os.path.join(GLib.get_user_data_dir(), "phonepad")     # who has entered the code before
+        os.makedirs(phones, mode=0o700, exist_ok=True)
         try:
             self.uxplay = subprocess.Popen(
-                ["uxplay", "-n", "Phonepad", "-nh", "-fps", "60",
+                ["uxplay", "-n", "Phonepad", "-nh", "-fps", "60", "-pin", self.code,
+                 "-reg", os.path.join(phones, "phones"), "-key", os.path.join(phones, "key"),
                  "-vrtp", f"config-interval=1 ! udpsink host=127.0.0.1 port={port}"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
         except OSError:
