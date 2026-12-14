@@ -116,7 +116,7 @@ def gatt():
 # How iOS moves its pointer, measured on an iPhone 13 (iOS 26.6) from the mirrored picture: a
 # report of v counts, one every TICK ms, moves it v * gain(v) points, where iOS first rounds the
 # speed v down to a whole number; the pointer stays EDGE points away from the screen's sides.
-# shortcut: holds for the tracking speed set in AssistiveTouch that day, measure again if it changes
+# shortcut: only holds for AssistiveTouch's default tracking speed, measure again to support others
 TICK, SLOW, FASTER, EDGE, TOP_SPEED = 11, 0.2284, 0.04532, 15, 28
 BEND = 0.000032
 
