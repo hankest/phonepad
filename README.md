@@ -64,7 +64,7 @@ See your iPhone's screen on Linux and control it with your mouse and keyboard. N
 
 ## Use it
 
-Open Phonepad, then pick it on the phone under Control Center > Screen Mirroring. Both need to be on the same Wi-Fi. The first time, the phone asks for the 4-digit code shown in the window, so nobody else on the Wi-Fi can connect.
+Open Phonepad, then pick it on the phone under Control Center > Screen Mirroring. Both need to be on the same Wi-Fi. The first time, click "Allow" in the window and pick Phonepad on the phone again. Phones you haven't allowed can't connect.
 
 Click to tap, drag to swipe, scroll and type as usual. The buttons on the side open the home screen and the app switcher.
 

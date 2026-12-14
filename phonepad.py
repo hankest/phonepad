@@ -12,7 +12,6 @@ import argparse
 import math
 import os
 import re
-import secrets
 import socket
 import struct
 import subprocess
@@ -146,6 +145,7 @@ window { background: #14161c; color: #eceff6; }
 .side { background: #1e212a; padding: 8px; }
 .side button { font-size: 12px; padding: 0; }
 """
+DEVICE_ID = r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
 DECODERS = "avdec_h264", "openh264dec", "vah264dec"        # whichever the distro ships
 SIDE = 72           # width of the strip with the buttons
 
@@ -167,7 +167,8 @@ class Phonepad(Gtk.Application):
         self.todo = []                  # (dx, dy) pushes and [buttons, position] clicks still to send
         self.ticking = self.drawing = False
         self.pipeline = None
-        self.code = str(1000 + secrets.randbelow(9000))     # a phone that mirrors for the first time must enter it
+        self.phones = os.path.join(GLib.get_user_data_dir(), "phonepad", "phones")     # ids allowed to mirror
+        self.offer, self.offer_click = "", None         # a question on screen, waiting for a click
         self.bus, self.uxplay, self.trouble, self.was_pairable = None, None, "", None
         self.values, self.listening, self.linked, self.old_bluez = {}, set(), set(), True
 
@@ -185,7 +186,7 @@ class Phonepad(Gtk.Application):
         self.note.add_css_class("note")
         self.pair = Gtk.Button(label="Pair a new phone", halign=Gtk.Align.CENTER)
         self.pair.connect("clicked", lambda _b: self.start_pairing())
-        self.accept = Gtk.Button(label="Yes, pair", halign=Gtk.Align.CENTER, visible=False)
+        self.accept = Gtk.Button(halign=Gtk.Align.CENTER, visible=False)
         self.accept.add_css_class("suggested-action")
         self.help = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
         for w in (self.note, self.pair, self.accept):
@@ -243,11 +244,25 @@ class Phonepad(Gtk.Application):
             steps.append("To control the phone:\nopen Settings, then Bluetooth,\n"
                          f"and tap {GLib.get_host_name()}")
         if not self.frame:
-            steps.append("To see it:\nopen Control Center,\nthen Screen Mirroring,\nand pick Phonepad.\n"
-                         f"If it asks for a code: {self.code}")
-        self.note.set_label(self.trouble or "\n\n".join(steps))
-        self.help.set_visible(bool(self.trouble or not self.frame))
-        self.pair.set_visible(not on and not self.accept.get_visible() and self.bus is not None)
+            steps.append("To see it:\nopen Control Center,\nthen Screen Mirroring,\nand pick Phonepad")
+        self.note.set_label(self.offer or self.trouble or "\n\n".join(steps))
+        self.accept.set_visible(bool(self.offer))
+        self.help.set_visible(bool(self.offer or self.trouble or not self.frame))
+        self.pair.set_visible(not on and not self.offer and self.bus is not None)
+
+    def ask(self, question, button, then):
+        """Put a question in the window. Only a click on the button does anything."""
+        if self.offer_click:
+            self.accept.disconnect(self.offer_click)
+
+        def clicked(b):
+            b.disconnect(self.offer_click)
+            self.offer, self.offer_click = "", None
+            then()
+            self.show_state()
+        self.offer, self.offer_click = question, self.accept.connect("clicked", clicked)
+        self.accept.set_label(button)
+        self.show_state()
 
     # ---- the picture
     def start_picture(self):
@@ -265,18 +280,25 @@ class Phonepad(Gtk.Application):
             "! appsink name=out emit-signals=true sync=false max-buffers=1 drop=true")
         self.pipeline.get_by_name("out").connect("new-sample", self.on_frame)
         self.pipeline.set_state(Gst.State.PLAYING)
-        phones = os.path.join(GLib.get_user_data_dir(), "phonepad")     # who has entered the code before
-        os.makedirs(phones, mode=0o700, exist_ok=True)
+        self.start_uxplay(port)
+
+    def start_uxplay(self, port):
+        """Only phones the user has allowed may mirror; UxPlay names the ones it turns away."""
+        try:
+            with open(self.phones) as f:
+                allowed = re.findall("^" + DEVICE_ID, f.read(), re.M)       # not from the names behind them
+        except OSError:
+            allowed = []
         try:
             self.uxplay = subprocess.Popen(
-                ["uxplay", "-n", "Phonepad", "-nh", "-fps", "60", "-pin", self.code,
-                 "-reg", os.path.join(phones, "phones"), "-key", os.path.join(phones, "key"),
-                 "-vrtp", f"config-interval=1 ! udpsink host=127.0.0.1 port={port}"],
+                ["uxplay", "-n", "Phonepad", "-nh", "-fps", "60",
+                 "-vrtp", f"config-interval=1 ! udpsink host=127.0.0.1 port={port}", "-restrict",
+                 *(arg for phone in allowed for arg in ("-allow", phone))],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
         except OSError:
             self.trouble = "UxPlay isn't installed, so there is no picture.\nSee the README."
             return
-        threading.Thread(target=self.watch_uxplay, daemon=True).start()
+        threading.Thread(target=self.watch_uxplay, args=(self.uxplay, port, allowed), daemon=True).start()
 
     def on_frame(self, sink):
         sample = sink.pull_sample()
@@ -297,12 +319,27 @@ class Phonepad(Gtk.Application):
             self.show_state()
         return False
 
-    def watch_uxplay(self):
+    def watch_uxplay(self, uxplay, port, allowed):
         line = ""
-        for line in self.uxplay.stdout:
-            if re.search(r"Open connections: 0\b", line):
+        for line in uxplay.stdout:
+            asking = re.search(rf"connection request from (.*) \(.*\) with deviceID = ({DEVICE_ID})", line)
+            if asking and asking[2] not in allowed:
+                GLib.idle_add(self.phone_asks, asking[1][:40], asking[2], port)
+            elif re.search(r"Open connections: 0\b", line):
                 GLib.idle_add(self.mirroring_ended)
-        GLib.idle_add(self.uxplay_stopped, line.strip())
+        GLib.idle_add(self.uxplay_stopped, uxplay, line.strip())
+
+    def phone_asks(self, name, phone, port):
+        def allow():
+            os.makedirs(os.path.dirname(self.phones), mode=0o700, exist_ok=True)
+            with open(self.phones, "a") as f:
+                f.write(f"{phone} {name}\n")
+            old, self.uxplay = self.uxplay, None
+            old.terminate()
+            old.wait()                  # it has to give up the name Phonepad first
+            self.start_uxplay(port)
+        self.ask(f"{name} wants to show its screen here.\n\nAfter you allow it,\npick Phonepad on the phone again.", "Allow", allow)
+        return False
 
     def mirroring_ended(self):
         self.frame = None
@@ -310,7 +347,9 @@ class Phonepad(Gtk.Application):
         self.show_state()
         return False
 
-    def uxplay_stopped(self, last_words):
+    def uxplay_stopped(self, uxplay, last_words):
+        if uxplay is not self.uxplay:   # replaced on purpose
+            return False
         self.trouble = f"UxPlay stopped, so there is no picture.\nIs avahi-daemon running?\n\n{last_words[:200]}"
         return self.mirroring_ended()
 
@@ -384,24 +423,12 @@ class Phonepad(Gtk.Application):
         if method == "ReadValue":
             return call.return_value(GLib.Variant("(ay)", (self.values[path][args.unpack()[0].get("offset", 0):],)))
         if method in ("RequestConfirmation", "RequestAuthorization"):
-            return self.ask(args.unpack()[1] if method == "RequestConfirmation" else None, call)
+            code = f"\nDoes it show {args.unpack()[1]:06d}?" if method == "RequestConfirmation" else ""
+            return self.ask("A phone wants to pair." + code, "Yes, pair", lambda: call.return_value(None))
         if method in ("StartNotify", "StopNotify"):
             (self.listening.add if method == "StartNotify" else self.listening.discard)(path)
             self.show_state()
         call.return_value(None)
-
-    def ask(self, code, call):
-        """Pairing only goes through after a click here, with the code shown."""
-        def accept(b):
-            b.disconnect(clicked)
-            b.set_visible(False)
-            call.return_value(None)
-            self.show_state()
-        clicked = self.accept.connect("clicked", accept)
-        self.accept.set_visible(True)
-        self.pair.set_visible(False)
-        self.help.set_visible(True)
-        self.note.set_label("A phone wants to pair." + (f"\nDoes it show {code:06d}?" if code is not None else ""))
 
     def send(self, name, report):
         path = f"{ROOT}/hid/{name}"
